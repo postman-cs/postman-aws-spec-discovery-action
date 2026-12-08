@@ -171,6 +171,13 @@ function fixtureGitEnv(binDir: string, hooksDir: string): NodeJS.ProcessEnv {
   // Temporary fixtures must use real git; clear shell-guard injection for non-interactive bash.
   delete env.BASH_ENV;
   delete env.ENV;
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_COMMON_DIR;
+  delete env.GIT_INDEX_FILE;
+  delete env.GIT_OBJECT_DIRECTORY;
+  delete env.GIT_ALTERNATE_OBJECT_DIRECTORIES;
+  delete env.GIT_PREFIX;
   return env;
 }
 

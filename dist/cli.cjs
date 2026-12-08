@@ -168530,6 +168530,11 @@ var actionContract = {
       description: "Optional Postman service-account access token, used only to enrich anonymous telemetry with the session account_type. When omitted, postman-api-key alone can mint one for the same purpose. Not used for any AWS or Postman asset operation.",
       required: false,
       default: ""
+    },
+    "postman-region": {
+      description: "Optional Postman cloud region (us or eu) used for telemetry credential calls. Defaults to us.",
+      required: false,
+      default: "us"
     }
   },
   outputs: {
@@ -180568,7 +180573,7 @@ function getInput(name, env2 = process.env) {
     const runnerValue = normalizeInputValue(runnerRaw);
     if (normalizedValue !== runnerValue) {
       throw new Error(
-        `Conflicting values for ${name}: ${normalizedName}=${JSON.stringify(normalizedValue)} vs ${runnerName}=${JSON.stringify(runnerValue)}`
+        `Conflicting values for ${name}: ${normalizedName} and ${runnerName} differ`
       );
     }
   }
@@ -183251,184 +183256,6 @@ async function execute(inputs, dependencies) {
   };
 }
 
-// src/lib/postman/credential-identity.ts
-var sessionPath = "/api/sessions/current";
-var DEFAULT_IAPUB_BASE_URL = "https://iapub.postman.co";
-var SESSION_MAX_ATTEMPTS = 3;
-var SESSION_RETRY_BASE_DELAY_MS = 500;
-var SESSION_RETRY_MAX_DELAY_MS = 8e3;
-var sessionMemo = /* @__PURE__ */ new Map();
-var memoizedSessionIdentity;
-var memoizedSessionFailure;
-function defaultSessionSleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-function defaultRandom() {
-  return Math.random();
-}
-function parseRetryAfterMs(value) {
-  const trimmed = value?.trim();
-  if (!trimmed) {
-    return void 0;
-  }
-  if (/^\d+$/.test(trimmed)) {
-    return Number(trimmed) * 1e3;
-  }
-  const dateMs = Date.parse(trimmed);
-  if (!Number.isNaN(dateMs)) {
-    return Math.max(0, dateMs - Date.now());
-  }
-  return void 0;
-}
-function parseRateLimitResetMs(value) {
-  const trimmed = value?.trim();
-  if (!trimmed || !/^\d+$/.test(trimmed)) {
-    return void 0;
-  }
-  const seconds = Number(trimmed);
-  const nowSeconds = Date.now() / 1e3;
-  if (seconds > nowSeconds) {
-    return Math.max(0, (seconds - nowSeconds) * 1e3);
-  }
-  return seconds * 1e3;
-}
-function computeSessionRetryDelayMs(response, attempt, random) {
-  const headers = response?.headers;
-  const signal = parseRetryAfterMs(headers?.get("retry-after") ?? null) ?? parseRateLimitResetMs(
-    headers?.get("ratelimit-reset") ?? headers?.get("x-ratelimit-reset") ?? null
-  );
-  if (signal !== void 0) {
-    return Math.min(Math.max(0, signal), SESSION_RETRY_MAX_DELAY_MS);
-  }
-  const ceiling = Math.min(SESSION_RETRY_MAX_DELAY_MS, SESSION_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1));
-  return Math.round(random() * ceiling);
-}
-function asRecord3(value) {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return void 0;
-  }
-  return value;
-}
-function coerceId(raw) {
-  return raw ? String(raw) : void 0;
-}
-function coerceText(raw) {
-  if (typeof raw !== "string") {
-    return void 0;
-  }
-  const trimmed = raw.trim();
-  return trimmed ? trimmed : void 0;
-}
-function normalizeBaseUrl(raw) {
-  return String(raw || "").replace(/\/+$/, "");
-}
-async function resolveSessionIdentity(opts) {
-  const accessToken = String(opts.accessToken || "").trim();
-  if (!accessToken) {
-    return void 0;
-  }
-  const baseUrl = normalizeBaseUrl(opts.iapubBaseUrl);
-  const memoKey = `${baseUrl}::${accessToken}`;
-  let pending = sessionMemo.get(memoKey);
-  if (!pending) {
-    pending = probeSessionIdentity(
-      baseUrl,
-      accessToken,
-      opts.fetchImpl ?? fetch,
-      Math.max(1, opts.maxAttempts ?? SESSION_MAX_ATTEMPTS),
-      opts.sleepImpl ?? defaultSessionSleep,
-      opts.randomImpl ?? defaultRandom
-    );
-    sessionMemo.set(memoKey, pending);
-  }
-  return pending;
-}
-async function resolveTelemetryAccountType(accessToken, fetchImpl) {
-  const token = String(accessToken || "").trim();
-  if (!token) {
-    return void 0;
-  }
-  const identity = await resolveSessionIdentity({
-    iapubBaseUrl: DEFAULT_IAPUB_BASE_URL,
-    accessToken: token,
-    ...fetchImpl ? { fetchImpl } : {}
-  }).catch(() => void 0);
-  return identity?.consumerType;
-}
-async function parseSessionResponse(response) {
-  let payload2;
-  try {
-    payload2 = asRecord3(await response.json());
-  } catch {
-    return void 0;
-  }
-  if (!payload2) {
-    return void 0;
-  }
-  const root5 = asRecord3(payload2.session) ?? payload2;
-  const identity = asRecord3(root5.identity);
-  const data2 = asRecord3(root5.data);
-  const user = asRecord3(data2?.user);
-  const roleEntries = Array.isArray(user?.roles) ? user.roles.map((entry) => coerceText(entry) ?? coerceId(entry)).filter((entry) => Boolean(entry)) : [];
-  const singleRole = coerceText(user?.role);
-  const roles = roleEntries.length > 0 ? roleEntries : singleRole ? [singleRole] : void 0;
-  return {
-    source: "iapub/sessions",
-    userId: coerceId(identity?.user) ?? coerceId(user?.id),
-    fullName: coerceText(user?.fullName) ?? coerceText(user?.name) ?? coerceText(user?.username),
-    teamId: coerceId(identity?.team),
-    teamName: coerceText(user?.teamName),
-    teamDomain: coerceText(identity?.domain),
-    ...roles ? { roles } : {},
-    consumerType: coerceText(root5.consumerType) ?? coerceText(data2?.consumerType) ?? coerceText(user?.consumerType)
-  };
-}
-async function probeSessionIdentity(baseUrl, accessToken, fetchImpl, maxAttempts, sleepImpl, random) {
-  let failure = "unavailable";
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    let response;
-    try {
-      response = await fetchImpl(`${baseUrl}${sessionPath}`, {
-        method: "GET",
-        headers: { "x-access-token": accessToken }
-      });
-    } catch {
-      failure = "unavailable";
-      if (attempt < maxAttempts) {
-        await sleepImpl(computeSessionRetryDelayMs(void 0, attempt, random));
-        continue;
-      }
-      break;
-    }
-    if (response.ok) {
-      const resolved = await parseSessionResponse(response);
-      if (resolved) {
-        memoizedSessionIdentity = resolved;
-        memoizedSessionFailure = void 0;
-        return resolved;
-      }
-      failure = "unavailable";
-      break;
-    }
-    if (response.status === 401 || response.status === 403) {
-      failure = "auth";
-      break;
-    }
-    if (response.status === 429 || response.status >= 500) {
-      failure = "unavailable";
-      if (attempt < maxAttempts) {
-        await sleepImpl(computeSessionRetryDelayMs(response, attempt, random));
-        continue;
-      }
-      break;
-    }
-    failure = "unavailable";
-    break;
-  }
-  memoizedSessionFailure = failure;
-  return void 0;
-}
-
 // node_modules/@postman-cs/automation-core/dist/ci-context.js
 function norm(value) {
   const trimmed = (value ?? "").trim();
@@ -183989,6 +183816,26 @@ function createLogger(options) {
   return root5;
 }
 
+// node_modules/@postman-cs/automation-core/dist/http/http-error.js
+function toOneLine(value) {
+  const source = String(value ?? "");
+  let output = "";
+  let pendingSpace = false;
+  for (let index = 0; index < source.length; index += 1) {
+    const code = source.charCodeAt(index);
+    if (code <= 32 || code === 127) {
+      pendingSpace = output.length > 0;
+      continue;
+    }
+    if (pendingSpace) {
+      output += " ";
+      pendingSpace = false;
+    }
+    output += source.charAt(index);
+  }
+  return output;
+}
+
 // node_modules/@postman-cs/automation-core/dist/http/retry.js
 function sleep2(delayMs) {
   return new Promise((resolve) => {
@@ -184032,13 +183879,274 @@ async function retry(operation2, options = {}) {
   throw new Error("Retry exhausted without returning or throwing");
 }
 
+// node_modules/@postman-cs/automation-core/dist/http/endpoints.js
+var PROD_US_ENDPOINTS = Object.freeze({
+  apiBaseUrl: "https://api.getpostman.com",
+  iapubBaseUrl: "https://iapub.postman.co",
+  bifrostBaseUrl: "https://bifrost-premium-https-v4.gw.postman.com",
+  fallbackBaseUrl: "https://go.postman.co/_api",
+  gatewayBaseUrl: "https://gateway.postman.com",
+  webBaseUrl: "https://go.postman.co",
+  observabilityBaseUrl: "https://api.observability.postman.com",
+  observabilityEnv: "production",
+  cliInstallUrl: "https://dl-cli.pstmn.io/install/unix.sh",
+  cliWindowsInstallUrl: "https://dl-cli.pstmn.io/install/win64.ps1",
+  appVersionBaseUrl: "https://dl.pstmn.io"
+});
+var PROD_EU_ENDPOINTS = Object.freeze({
+  apiBaseUrl: "https://api.eu.postman.com",
+  iapubBaseUrl: "https://iapub.eu.postman.co",
+  bifrostBaseUrl: "https://bifrost-premium-https.gw.eu.postman.com",
+  fallbackBaseUrl: "https://go.eu.postman.co/_api",
+  gatewayBaseUrl: "https://gateway.eu.postman.com",
+  webBaseUrl: "https://go.eu.postman.co",
+  observabilityBaseUrl: "https://api.observability.eu.postman.com",
+  observabilityEnv: "production",
+  cliInstallUrl: "https://dl-cli.pstmn.io/install/unix.sh",
+  cliWindowsInstallUrl: "https://dl-cli.pstmn.io/install/win64.ps1",
+  appVersionBaseUrl: "https://dl.pstmn.io"
+});
+var BETA_US_ENDPOINTS = Object.freeze({
+  apiBaseUrl: "https://api.getpostman-beta.com",
+  iapubBaseUrl: "https://iapub.postman.co",
+  bifrostBaseUrl: "https://bifrost-https-v4.gw.postman-beta.com",
+  fallbackBaseUrl: "https://go.postman-beta.co/_api",
+  gatewayBaseUrl: "https://gateway.postman-beta.com",
+  webBaseUrl: "https://go.postman-beta.co",
+  observabilityBaseUrl: "https://api.observability.postman-beta.com",
+  observabilityEnv: "beta",
+  cliInstallUrl: "https://dl-cli.pstmn-beta.io/install/unix.sh",
+  cliWindowsInstallUrl: "https://dl-cli.pstmn-beta.io/install/win64.ps1",
+  appVersionBaseUrl: "https://dl.pstmn.io"
+});
+var POSTMAN_ENDPOINTS = Object.freeze({
+  prod: Object.freeze({
+    us: PROD_US_ENDPOINTS,
+    eu: PROD_EU_ENDPOINTS
+  }),
+  beta: Object.freeze({
+    us: BETA_US_ENDPOINTS
+  })
+});
+function parsePostmanRegion(value) {
+  const normalized = String(value || "us").trim().toLowerCase();
+  if (normalized === "us" || normalized === "eu") {
+    return normalized;
+  }
+  throw new Error(`Unsupported postman-region "${toOneLine(String(value ?? ""))}". Supported values: us, eu`);
+}
+function parsePostmanStack(value) {
+  const normalized = String(value || "prod").trim().toLowerCase();
+  if (normalized === "prod" || normalized === "beta") {
+    return normalized;
+  }
+  throw new Error(`Unsupported postman-stack "${toOneLine(String(value ?? ""))}". Supported values: prod, beta`);
+}
+function resolvePostmanEndpoints(stack = "prod", region = "us") {
+  const normalizedStack = parsePostmanStack(stack);
+  const normalizedRegion = parsePostmanRegion(region);
+  if (normalizedStack === "beta" && normalizedRegion !== "us") {
+    throw new Error("postman-region=eu is only supported with postman-stack=prod");
+  }
+  const entry = normalizedStack === "beta" ? POSTMAN_ENDPOINTS.beta.us : POSTMAN_ENDPOINTS.prod[normalizedRegion];
+  return { ...entry };
+}
+
+// node_modules/@postman-cs/automation-core/dist/http/gateway-client.js
+var DEFAULT_POSTMAN_BIFROST_BASE_URL = POSTMAN_ENDPOINTS.prod.us.bifrostBaseUrl;
+
+// src/lib/postman/credential-identity.ts
+var sessionPath = "/api/sessions/current";
+var DEFAULT_IAPUB_BASE_URL = POSTMAN_ENDPOINTS.prod.us.iapubBaseUrl;
+var SESSION_MAX_ATTEMPTS = 3;
+var SESSION_RETRY_BASE_DELAY_MS = 500;
+var SESSION_RETRY_MAX_DELAY_MS = 8e3;
+var sessionMemo = /* @__PURE__ */ new Map();
+var memoizedSessionIdentity;
+var memoizedSessionFailure;
+function defaultSessionSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+function defaultRandom() {
+  return Math.random();
+}
+function parseRetryAfterMs2(value) {
+  const trimmed = value?.trim();
+  if (!trimmed) {
+    return void 0;
+  }
+  if (/^\d+$/.test(trimmed)) {
+    return Number(trimmed) * 1e3;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    return Math.max(0, dateMs - Date.now());
+  }
+  return void 0;
+}
+function parseRateLimitResetMs(value) {
+  const trimmed = value?.trim();
+  if (!trimmed || !/^\d+$/.test(trimmed)) {
+    return void 0;
+  }
+  const seconds = Number(trimmed);
+  const nowSeconds = Date.now() / 1e3;
+  if (seconds > nowSeconds) {
+    return Math.max(0, (seconds - nowSeconds) * 1e3);
+  }
+  return seconds * 1e3;
+}
+function computeSessionRetryDelayMs(response, attempt, random) {
+  const headers = response?.headers;
+  const signal = parseRetryAfterMs2(headers?.get("retry-after") ?? null) ?? parseRateLimitResetMs(
+    headers?.get("ratelimit-reset") ?? headers?.get("x-ratelimit-reset") ?? null
+  );
+  if (signal !== void 0) {
+    return Math.min(Math.max(0, signal), SESSION_RETRY_MAX_DELAY_MS);
+  }
+  const ceiling = Math.min(SESSION_RETRY_MAX_DELAY_MS, SESSION_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1));
+  return Math.round(random() * ceiling);
+}
+function asRecord3(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return void 0;
+  }
+  return value;
+}
+function coerceId(raw) {
+  return raw ? String(raw) : void 0;
+}
+function coerceText(raw) {
+  if (typeof raw !== "string") {
+    return void 0;
+  }
+  const trimmed = raw.trim();
+  return trimmed ? trimmed : void 0;
+}
+function normalizeBaseUrl(raw) {
+  return String(raw || "").replace(/\/+$/, "");
+}
+async function resolveSessionIdentity(opts) {
+  const accessToken = String(opts.accessToken || "").trim();
+  if (!accessToken) {
+    return void 0;
+  }
+  const baseUrl = normalizeBaseUrl(opts.iapubBaseUrl);
+  const memoKey = `${baseUrl}::${accessToken}`;
+  let pending = sessionMemo.get(memoKey);
+  if (!pending) {
+    pending = probeSessionIdentity(
+      baseUrl,
+      accessToken,
+      opts.fetchImpl ?? fetch,
+      Math.max(1, opts.maxAttempts ?? SESSION_MAX_ATTEMPTS),
+      opts.sleepImpl ?? defaultSessionSleep,
+      opts.randomImpl ?? defaultRandom
+    );
+    sessionMemo.set(memoKey, pending);
+  }
+  return pending;
+}
+async function resolveTelemetryAccountType(accessToken, fetchImpl, iapubBaseUrl = DEFAULT_IAPUB_BASE_URL) {
+  const token = String(accessToken || "").trim();
+  if (!token) {
+    return void 0;
+  }
+  const identity = await resolveSessionIdentity({
+    iapubBaseUrl,
+    accessToken: token,
+    ...fetchImpl ? { fetchImpl } : {}
+  }).catch(() => void 0);
+  return identity?.consumerType;
+}
+async function parseSessionResponse(response) {
+  let payload2;
+  try {
+    payload2 = asRecord3(await response.json());
+  } catch {
+    return void 0;
+  }
+  if (!payload2) {
+    return void 0;
+  }
+  const root5 = asRecord3(payload2.session) ?? payload2;
+  const identity = asRecord3(root5.identity);
+  const data2 = asRecord3(root5.data);
+  const user = asRecord3(data2?.user);
+  const roleEntries = Array.isArray(user?.roles) ? user.roles.map((entry) => coerceText(entry) ?? coerceId(entry)).filter((entry) => Boolean(entry)) : [];
+  const singleRole = coerceText(user?.role);
+  const roles = roleEntries.length > 0 ? roleEntries : singleRole ? [singleRole] : void 0;
+  return {
+    source: "iapub/sessions",
+    userId: coerceId(identity?.user) ?? coerceId(user?.id),
+    fullName: coerceText(user?.fullName) ?? coerceText(user?.name) ?? coerceText(user?.username),
+    teamId: coerceId(identity?.team),
+    teamName: coerceText(user?.teamName),
+    teamDomain: coerceText(identity?.domain),
+    ...roles ? { roles } : {},
+    consumerType: coerceText(root5.consumerType) ?? coerceText(data2?.consumerType) ?? coerceText(user?.consumerType)
+  };
+}
+async function probeSessionIdentity(baseUrl, accessToken, fetchImpl, maxAttempts, sleepImpl, random) {
+  let failure = "unavailable";
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    let response;
+    try {
+      response = await fetchImpl(`${baseUrl}${sessionPath}`, {
+        method: "GET",
+        headers: { "x-access-token": accessToken }
+      });
+    } catch {
+      failure = "unavailable";
+      if (attempt < maxAttempts) {
+        await sleepImpl(computeSessionRetryDelayMs(void 0, attempt, random));
+        continue;
+      }
+      break;
+    }
+    if (response.ok) {
+      const resolved = await parseSessionResponse(response);
+      if (resolved) {
+        memoizedSessionIdentity = resolved;
+        memoizedSessionFailure = void 0;
+        return resolved;
+      }
+      failure = "unavailable";
+      break;
+    }
+    if (response.status === 401 || response.status === 403) {
+      failure = "auth";
+      break;
+    }
+    if (response.status === 429 || response.status >= 500) {
+      failure = "unavailable";
+      if (attempt < maxAttempts) {
+        await sleepImpl(computeSessionRetryDelayMs(response, attempt, random));
+        continue;
+      }
+      break;
+    }
+    failure = "unavailable";
+    break;
+  }
+  memoizedSessionFailure = failure;
+  return void 0;
+}
+
 // src/lib/postman/base-urls.ts
 var POSTMAN_ENDPOINT_PROFILES = {
   prod: {
-    apiBaseUrl: "https://api.getpostman.com",
-    iapubBaseUrl: "https://iapub.postman.co"
+    apiBaseUrl: POSTMAN_ENDPOINTS.prod.us.apiBaseUrl,
+    iapubBaseUrl: POSTMAN_ENDPOINTS.prod.us.iapubBaseUrl
   }
 };
+function resolvePostmanTelemetryEndpoints(region = "us") {
+  const endpoints = resolvePostmanEndpoints("prod", region);
+  return {
+    apiBaseUrl: endpoints.apiBaseUrl,
+    iapubBaseUrl: endpoints.iapubBaseUrl
+  };
+}
 
 // src/lib/postman/pmak-diagnostics.ts
 var memo = /* @__PURE__ */ new Map();
@@ -184256,6 +184364,9 @@ function resolveTelemetryTeamId(env2) {
   return String(env2.POSTMAN_TEAM_ID ?? "").trim() || void 0;
 }
 async function prepareTelemetryCredentials(options) {
+  const endpoints = resolvePostmanTelemetryEndpoints(options.postmanRegion);
+  const apiBaseUrl = options.apiBaseUrl || endpoints.apiBaseUrl;
+  const iapubBaseUrl = options.iapubBaseUrl || endpoints.iapubBaseUrl;
   const apiKey = String(options.postmanApiKey || "").trim();
   const accessToken = String(options.postmanAccessToken || "").trim();
   if (!apiKey && !accessToken) {
@@ -184264,7 +184375,7 @@ async function prepareTelemetryCredentials(options) {
   const provider = new AccessTokenProvider({
     accessToken,
     apiKey,
-    apiBaseUrl: options.apiBaseUrl || POSTMAN_ENDPOINT_PROFILES.prod.apiBaseUrl,
+    apiBaseUrl,
     onToken: options.onToken,
     ...options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}
   });
@@ -184279,7 +184390,11 @@ async function prepareTelemetryCredentials(options) {
       return { provider };
     }
   }
-  const accountType = await resolveTelemetryAccountType(provider.current(), options.fetchImpl);
+  const accountType = await resolveTelemetryAccountType(
+    provider.current(),
+    options.fetchImpl,
+    iapubBaseUrl
+  );
   return {
     provider,
     ...accountType ? { accountType } : {}
@@ -184351,7 +184466,8 @@ var CLI_INPUT_NAMES = [
   "max-attempts",
   "include-v2",
   "postman-api-key",
-  "postman-access-token"
+  "postman-access-token",
+  "postman-region"
 ];
 var META_OPTIONS = /* @__PURE__ */ new Set(["result-json", "dotenv-path", "help", "version"]);
 var KNOWN_OPTIONS = /* @__PURE__ */ new Set([...CLI_INPUT_NAMES, ...META_OPTIONS]);
@@ -184529,20 +184645,24 @@ async function runCli(argv = process.argv.slice(2), runtime = {}) {
     logger: reporter
   });
   telemetry.setTeamId(resolveTelemetryTeamId(config.inputEnv));
-  const postmanApiKey = config.inputEnv.INPUT_POSTMAN_API_KEY ?? env2.POSTMAN_API_KEY;
-  const postmanAccessToken = config.inputEnv.INPUT_POSTMAN_ACCESS_TOKEN ?? env2.POSTMAN_ACCESS_TOKEN;
-  logger2.addSecret(postmanApiKey);
-  logger2.addSecret(postmanAccessToken);
-  const { accountType } = await logger2.phase(
-    "prepare-telemetry-credentials",
-    async () => prepareTelemetryCredentials({
-      postmanApiKey,
-      postmanAccessToken,
-      onToken: (token) => logger2.addSecret(token),
-      onWarning: (message) => reporter.warning(message)
-    })
-  );
+  let accountType;
   try {
+    const postmanApiKey = getInput("postman-api-key", config.inputEnv) ?? env2.POSTMAN_API_KEY;
+    const postmanAccessToken = getInput("postman-access-token", config.inputEnv) ?? env2.POSTMAN_ACCESS_TOKEN;
+    const postmanRegion = parsePostmanRegion(getInput("postman-region", config.inputEnv));
+    logger2.addSecret(postmanApiKey);
+    logger2.addSecret(postmanAccessToken);
+    const prepared = await logger2.phase(
+      "prepare-telemetry-credentials",
+      async () => prepareTelemetryCredentials({
+        postmanApiKey,
+        postmanAccessToken,
+        postmanRegion,
+        onToken: (token) => logger2.addSecret(token),
+        onWarning: (message) => reporter.warning(message)
+      })
+    );
+    accountType = prepared.accountType;
     const result = await execute(inputs, {
       core: reporter,
       aws: new AwsApiGatewaySdkClient(inputs.awsRegion, {

@@ -50,7 +50,8 @@ describe('action contract', () => {
     'terraform-state-paths-json': false,
     'output-dir': false,
     'postman-api-key': false,
-    'postman-access-token': false
+    'postman-access-token': false,
+    'postman-region': false
   } as const;
   const expectedExistingOutputDescriptions = {
     'resolution-json': 'JSON resolution result describing status, source type, confidence, and evidence.',
