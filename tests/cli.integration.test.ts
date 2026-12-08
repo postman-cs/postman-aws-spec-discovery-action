@@ -8,11 +8,15 @@ const { executeMock, resolveInputsMock } = vi.hoisted(() => ({
   resolveInputsMock: vi.fn()
 }));
 
-vi.mock('../src/runtime.js', () => ({
-  defaultWriteSpecFile: vi.fn(),
-  execute: executeMock,
-  resolveInputs: resolveInputsMock
-}));
+vi.mock('../src/runtime.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/runtime.js')>();
+  return {
+    ...actual,
+    defaultWriteSpecFile: vi.fn(),
+    execute: executeMock,
+    resolveInputs: resolveInputsMock
+  };
+});
 
 vi.mock('../src/lib/aws/client.js', () => ({
   AwsApiGatewaySdkClient: class {

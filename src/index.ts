@@ -19,7 +19,13 @@ import {
   prepareTelemetryCredentials,
   resolveTelemetryTeamId
 } from './lib/postman/telemetry-credentials.js';
-import { actionSink, createLogger, createTelemetryContext, type Logger } from '@postman-cs/automation-core';
+import {
+  actionSink,
+  createLogger,
+  createTelemetryContext,
+  parsePostmanRegion,
+  type Logger
+} from '@postman-cs/automation-core';
 import { resolveActionVersion } from './action-version.js';
 
 export interface CoreLike extends InputReaderLike, ReporterLike {
@@ -49,32 +55,32 @@ export async function runAction(
     });
   const telemetry = createTelemetryContext({ action: 'postman-aws-spec-discovery-action', actionVersion, logger: actionCore });
   telemetry.setTeamId(resolveTelemetryTeamId(process.env));
-  const postmanApiKey = getInput('postman-api-key');
-  const postmanAccessToken = getInput('postman-access-token');
-  // Register before any phase can run: a credential that reaches the logger
-  // after the first line is a credential that already leaked once.
-  logger.addSecret(postmanApiKey);
-  logger.addSecret(postmanAccessToken);
-  if (postmanApiKey) {
-    actionCore.setSecret?.(postmanApiKey);
-  }
-  if (postmanAccessToken) {
-    actionCore.setSecret?.(postmanAccessToken);
-  }
-  // Optional telemetry enrichment (D1): mint/re-mint access token when PMAK is
-  // present, resolve account_type once, best-effort, before either completion emit.
-  const { accountType } = await logger.phase('prepare-telemetry-credentials', async () =>
-    prepareTelemetryCredentials({
-      postmanApiKey,
-      postmanAccessToken,
-      onToken: (token) => {
-        logger.addSecret(token);
-        actionCore.setSecret?.(token);
-      },
-      onWarning: (message) => actionCore.warning(message)
-    })
-  );
+  let accountType: string | undefined;
   try {
+    const postmanApiKey = getInput('postman-api-key');
+    const postmanAccessToken = getInput('postman-access-token');
+    const postmanRegion = parsePostmanRegion(getInput('postman-region'));
+    logger.addSecret(postmanApiKey);
+    logger.addSecret(postmanAccessToken);
+    if (postmanApiKey) {
+      actionCore.setSecret?.(postmanApiKey);
+    }
+    if (postmanAccessToken) {
+      actionCore.setSecret?.(postmanAccessToken);
+    }
+    const prepared = await logger.phase('prepare-telemetry-credentials', async () =>
+      prepareTelemetryCredentials({
+        postmanApiKey,
+        postmanAccessToken,
+        postmanRegion,
+        onToken: (token) => {
+          logger.addSecret(token);
+          actionCore.setSecret?.(token);
+        },
+        onWarning: (message) => actionCore.warning(message)
+      })
+    );
+    accountType = prepared.accountType;
     const result = await logger.phase('discover', async () =>
       runActionInner(actionCore, dependencies, logger)
     );
