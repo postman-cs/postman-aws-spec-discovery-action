@@ -3,7 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { parseCliArgs, runCli } from '../src/cli.js';
+import { runCli } from '../src/cli.js';
+import { AwsApiGatewaySdkClient } from '../src/lib/aws/client.js';
 import { runAction } from '../src/index.js';
 import { formatUserSafeError } from '../src/lib/logging/sanitize.js';
 import { __resetIdentityMemo } from '../src/lib/postman/credential-identity.js';
@@ -171,9 +172,34 @@ describe('AWS spec discovery postman-region routing and conflict safety', () => 
     ['underscore-form only', [], { INPUT_POSTMAN_REGION: 'eu' }],
     ['both equal', [], { 'INPUT_POSTMAN-REGION': 'eu', INPUT_POSTMAN_REGION: 'eu' }],
     ['CLI flag', ['--postman-region', 'eu'], {}]
-  ])('accepts %s for CLI postman-region parsing', (_label, argv, extraEnv) => {
-    const parsed = parseCliArgs(['--aws-region', 'us-east-1', ...argv], extraEnv as NodeJS.ProcessEnv);
-    expect(parsed.kind).toBe('run');
+  ])('selects EU on CLI when %s is set', async (_label, argv, extraEnv) => {
+    const urls: string[] = [];
+    globalThis.fetch = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      urls.push(url);
+      if (url === 'https://iapub.eu.postman.co/api/sessions/current') {
+        return new Response(
+          JSON.stringify({ session: { consumerType: 'service' } }),
+          { headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+    vi.spyOn(AwsApiGatewaySdkClient.prototype, 'getCallerIdentity').mockRejectedValue(
+      Object.assign(new Error('STOP_AFTER_PREFLIGHT'), { name: 'ExpiredTokenException' })
+    );
+
+    await expect(
+      runCli(['--aws-region', 'us-east-1', '--repo-root', tempDir, ...argv], {
+        env: {
+          INPUT_POSTMAN_ACCESS_TOKEN: 'pma_at_eu_cli',
+          POSTMAN_ACTIONS_TELEMETRY: 'off',
+          ...extraEnv
+        } as NodeJS.ProcessEnv,
+        writeStdout: () => undefined
+      })
+    ).rejects.toThrow('STOP_AFTER_PREFLIGHT');
+    expect(urls).toEqual(['https://iapub.eu.postman.co/api/sessions/current']);
   });
 
   it('fails closed on conflicting postman-region spellings before any Postman or AWS call', async () => {
